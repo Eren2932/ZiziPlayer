@@ -1,0 +1,160 @@
+name: Garden 8.0.0 - build and API 35
+
+# In the ZIP-based repository install this file OUTSIDE the ZIP, in .github/workflows/.
+# A push to the dedicated branch works even before the workflow is on the default branch.
+on:
+  push:
+    branches: [garden-check]
+    paths:
+      - 'ZiziPlayer-8.0.0.zip'
+      - '.github/workflows/garden-checks.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: garden-check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PROJECT: _src/ZiziPlayer-8.0.0
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /ZiziPlayer-8.0.0.zip
+
+      - name: Verify source archive, version and required inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          python3 - <<'PY' 2>&1 | tee reports/source.log
+          from pathlib import Path, PurePosixPath
+          import hashlib, re, stat, zipfile
+          archive = Path('ZiziPlayer-8.0.0.zip')
+          root = 'ZiziPlayer-8.0.0/'
+          print('SHA256:', hashlib.sha256(archive.read_bytes()).hexdigest())
+          with zipfile.ZipFile(archive) as z:
+              entries = z.infolist()
+              names = set(z.namelist())
+              if len(names) != len(entries) or len(entries) > 10000 or sum(i.file_size for i in entries) > 100*1024**2:
+                  raise SystemExit('Duplicate archive members or oversized source archive')
+              for item in entries:
+                  name = item.filename
+                  path = PurePosixPath(name)
+                  if (not name.startswith(root) or '..' in path.parts or '\\' in name or
+                      name.rstrip('/') != str(path) or stat.S_ISLNK(item.external_attr >> 16)):
+                      raise SystemExit('Invalid member: ' + name)
+              required = ['settings.gradle.kts', 'app/build.gradle.kts', 'tools/garden_ci.py',
+                          'tools/verify_camera_results.py', 'tools/test_garden_ci.py',
+                          'app/src/androidTest/assets/garden-motion.mp4']
+              required += ['app/src/main/res/drawable-nodpi/garden_' + paper + '.webp' for paper in
+                           ('depth', 'iris', 'koi', 'summit', 'vermilion', 'eclipse')]
+              for entry in required:
+                  if z.getinfo(root + entry).file_size == 0:
+                      raise SystemExit('Empty file: ' + entry)
+              config = z.read(root + 'app/build.gradle.kts').decode()
+              if (re.findall(r'^\s*versionCode\s*=\s*(\d+)\s*$', config, re.M) != ['285'] or
+                  re.findall(r'^\s*versionName\s*=\s*"([^"]+)"\s*$', config, re.M) != ['8.0.0']):
+                  raise SystemExit('Expected 8.0.0 / 285')
+              # A complete extraction reads every file and verifies its CRC.
+              Path('_src').mkdir()
+              z.extractall('_src')
+              print('8.0.0 (285), files:', sum(not i.is_dir() for i in entries), 'CRC OK')
+          PY
+
+      - name: Check Garden reporting and method inventory
+        working-directory: ${{ env.PROJECT }}
+        shell: bash
+        run: python3 tools/test_garden_ci.py -v 2>&1 | tee "$GITHUB_WORKSPACE/reports/report-tests.log"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+          cache-disabled: true
+
+      - name: Android SDK and tool versions
+        shell: bash
+        run: |
+          {
+            java -version
+            gradle --version
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;34.0.0' 'platform-tools'
+          } 2>&1 | tee reports/environment.log
+
+      - name: Compile debug and release Kotlin, run JVM tests and require GardenMotionTest
+        working-directory: ${{ env.PROJECT }}
+        shell: bash
+        run: |
+          gradle --no-daemon --max-workers=2 --console=plain --stacktrace :app:compileDebugKotlin :app:compileReleaseKotlin :app:testDebugUnitTest 2>&1 | tee "$GITHUB_WORKSPACE/reports/unit-tests.log"
+          python3 tools/garden_ci.py jvm
+
+      - name: Assemble app and instrumentation APKs before booting the emulator
+        id: apks
+        working-directory: ${{ env.PROJECT }}
+        shell: bash
+        run: |
+          gradle --no-daemon --max-workers=2 --console=plain --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest 2>&1 | tee "$GITHUB_WORKSPACE/reports/instrumentation-build.log"
+
+      - name: Enable KVM on the hosted runner
+        shell: bash
+        run: |
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          test -r /dev/kvm
+          test -w /dev/kvm
+
+      - name: GardenInputTest and GardenRenderingTest - separate runs, normal animations
+        timeout-minutes: 35
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          emulator-build: '15917651'
+          avd-name: zizi-garden-api35
+          force-avd-creation: true
+          cores: 2
+          ram-size: 2048M
+          heap-size: 256M
+          disable-animations: false
+          emulator-options: -no-window -gpu lavapipe -no-snapshot -noaudio -no-boot-anim -camera-back none -camera-front none
+          working-directory: ${{ env.PROJECT }}
+          script: python3 tools/garden_ci.py device
+
+      - name: Verify optimized release build with project debug signing fallback only
+        if: ${{ !cancelled() && steps.apks.outcome == 'success' }}
+        working-directory: ${{ env.PROJECT }}
+        shell: bash
+        run: |
+          gradle --no-daemon --max-workers=2 --console=plain --stacktrace :app:assembleRelease 2>&1 | tee "$GITHUB_WORKSPACE/reports/release-build.log"
+
+      - name: Upload logs and test results only, including partial failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Garden-checks-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            reports/
+            ${{ env.PROJECT }}/build/ci/garden/
+            ${{ env.PROJECT }}/app/build/test-results/testDebugUnitTest/TEST-*.xml
+            ${{ env.PROJECT }}/app/build/reports/tests/testDebugUnitTest/
+            ${{ env.PROJECT }}/app/build/outputs/androidTest-results/connected/
+            ${{ env.PROJECT }}/app/build/reports/androidTests/connected/
